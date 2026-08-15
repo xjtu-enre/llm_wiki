@@ -84,6 +84,17 @@ struct ModelToolCall {
     allow_overwrite: Option<bool>,
 }
 
+/// Some models emit tool plans as a bare array of `{ action, params }` objects
+/// (e.g. `[{"action":"wiki.search","params":{"query":"...","limit":5}}]`) instead
+/// of the `{ "toolCalls": [...] }` wrapper. Accept that shape so a planned
+/// `wiki.write_page` is not silently dropped.
+#[derive(Debug, Clone, Deserialize)]
+struct LegacyToolAction {
+    action: String,
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentLoopAction {
@@ -3822,8 +3833,52 @@ fn planned_tool_queries(plan: &ModelToolPlan, fallback_query: &str) -> BTreeMap<
 }
 
 fn parse_model_tool_plan(raw: &str) -> Result<ModelToolPlan, String> {
+    // 标准格式：{"toolCalls":[...]}
+    if let Some(obj) = extract_json_object(raw) {
+        if let Ok(plan) = serde_json::from_str::<ModelToolPlan>(obj) {
+            return Ok(plan);
+        }
+    }
+    // 兼容格式：模型直接输出 [{"action":"...","params":{...}}] 数组
+    if let Some(arr) = extract_json_array(raw) {
+        if let Ok(actions) = serde_json::from_str::<Vec<LegacyToolAction>>(arr) {
+            return Ok(legacy_actions_to_plan(actions));
+        }
+    }
     let json_text = extract_json_object(raw).unwrap_or(raw).trim();
-    serde_json::from_str(json_text).map_err(|err| format!("Invalid Agent tool plan JSON: {err}"))
+    Err(format!("Invalid Agent tool plan JSON: {json_text}"))
+}
+
+fn legacy_actions_to_plan(actions: Vec<LegacyToolAction>) -> ModelToolPlan {
+    let tool_calls = actions
+        .into_iter()
+        .map(|action| {
+            let params = action.params.unwrap_or_else(|| serde_json::json!({}));
+            ModelToolCall {
+                tool: action.action,
+                query: legacy_str_param(&params, "query"),
+                command: legacy_str_param(&params, "command"),
+                path: legacy_str_param(&params, "path"),
+                content: legacy_str_param(&params, "content"),
+                allow_overwrite: params
+                    .get("allowOverwrite")
+                    .or_else(|| params.get("allow_overwrite"))
+                    .and_then(serde_json::Value::as_bool),
+                timeout_seconds: params
+                    .get("timeoutSeconds")
+                    .or_else(|| params.get("timeout_seconds"))
+                    .and_then(serde_json::Value::as_u64),
+            }
+        })
+        .collect();
+    ModelToolPlan { tool_calls }
+}
+
+fn legacy_str_param(params: &serde_json::Value, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -3833,6 +3888,16 @@ fn extract_json_object(raw: &str) -> Option<&str> {
         return None;
     }
     Some(&raw[start..=end])
+}
+
+fn extract_json_array(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let start = trimmed.find('[')?;
+    let end = trimmed.rfind(']')?;
+    if end <= start {
+        return None;
+    }
+    Some(&trimmed[start..=end])
 }
 
 fn check_cancel(cancellation: Option<&AgentCancellationToken>) -> Result<(), String> {
@@ -4793,6 +4858,22 @@ mod tests {
         let raw = r#"{"action":"final","answer":"grounded answer"}"#;
         let action = parse_agent_loop_action(raw);
         assert_eq!(forced_final_answer(raw, &action, &[]), "grounded answer");
+    }
+
+    #[test]
+    fn parse_model_tool_plan_accepts_legacy_action_params_array() {
+        let raw = r##"[
+            {"action":"wiki.search","params":{"query":"Config propagation","limit":5}},
+            {"action":"wiki.write_page","params":{"path":"wiki/queries/config.md","content":"# Config","allowOverwrite":true}}
+        ]"##;
+        let plan = parse_model_tool_plan(raw).unwrap();
+        assert_eq!(plan.tool_calls.len(), 2);
+        assert_eq!(plan.tool_calls[0].tool, "wiki.search");
+        assert_eq!(plan.tool_calls[0].query.as_deref(), Some("Config propagation"));
+        assert_eq!(plan.tool_calls[1].tool, "wiki.write_page");
+        assert_eq!(plan.tool_calls[1].path.as_deref(), Some("wiki/queries/config.md"));
+        assert_eq!(plan.tool_calls[1].content.as_deref(), Some("# Config"));
+        assert_eq!(plan.tool_calls[1].allow_overwrite, Some(true));
     }
 
     #[test]
